@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'auth_service.dart';
+import 'models.dart';
 import 'nutrition.dart';
 
 class ClinicRepository {
@@ -22,6 +23,12 @@ class ClinicRepository {
     return String.fromCharCodes(
       List.generate(6, (_) => _alphabet.codeUnitAt(r.nextInt(_alphabet.length))),
     );
+  }
+
+  /// Link para o paciente abrir o app já no cadastro, com o código preenchido.
+  static String inviteLink(String code) {
+    final base = kIsWeb && Uri.base.origin.startsWith('http') ? Uri.base.origin : 'https://nutrimais-e5224.web.app';
+    return '$base/?convite=${normalizeCode(code)}';
   }
 
   static String normalizeCode(String s) => s.trim().toUpperCase();
@@ -94,7 +101,7 @@ class ClinicRepository {
     if (uid == null) return [];
     final rows = await _c
         .from('perfil')
-        .select('id, nome, email, criado_em')
+        .select('id, nome, email, criado_em, detalhe1, detalhe2, diabetes, glicemia_min, glicemia_max')
         .eq('nutricionista_id', uid)
         .order('nome');
     return [for (final r in rows) Map<String, dynamic>.from(r)];
@@ -114,6 +121,107 @@ class ClinicRepository {
     } catch (e) {
       debugPrint('[Clinic] deletePatient falhou: $e');
       return 'Sem conexão. Tente de novo.';
+    }
+  }
+
+  // ---------------- glicemia ----------------
+  /// Medições do paciente [uid], da mais nova para a mais antiga.
+  static Future<List<GlucoseLog>> listGlucose(String uid, {int limit = 500}) async {
+    final rows = await _c
+        .from('glicemia')
+        .select('id, valor, contexto, medido_em')
+        .eq('paciente_id', uid)
+        .order('medido_em', ascending: false)
+        .limit(limit);
+    return [for (final r in rows) GlucoseLog.fromRow(Map<String, dynamic>.from(r))];
+  }
+
+  /// Última medição de cada paciente da nutricionista (uid -> medição).
+  static Future<Map<String, GlucoseLog>> lastGlucoseOfMyPatients() async {
+    final rows = await _c
+        .from('glicemia')
+        .select('id, paciente_id, valor, contexto, medido_em')
+        .order('medido_em', ascending: false)
+        .limit(1000);
+    final out = <String, GlucoseLog>{};
+    for (final r in rows) {
+      out.putIfAbsent(r['paciente_id'] as String, () => GlucoseLog.fromRow(Map<String, dynamic>.from(r)));
+    }
+    return out;
+  }
+
+  static Future<String?> addGlucose(GlucoseLog g) async {
+    try {
+      await _c.from('glicemia').insert({
+        'valor': g.value,
+        'contexto': g.context,
+        'medido_em': (g.at ?? DateTime.now()).toUtc().toIso8601String(),
+      });
+      return null;
+    } catch (e) {
+      debugPrint('[Clinic] addGlucose falhou: $e');
+      return 'Não foi possível salvar a medição no servidor.';
+    }
+  }
+
+  /// A nutricionista define a faixa de glicemia do paciente. null = deu certo.
+  static Future<String?> setThresholds(String patientUid, int min, int max) async {
+    try {
+      await _c.rpc('definir_limiares', params: {'p_paciente': patientUid, 'p_min': min, 'p_max': max});
+      return null;
+    } on PostgrestException catch (e) {
+      debugPrint('[Clinic] setThresholds: ${e.code} ${e.message}');
+      if (e.message.contains('sem_permissao')) return 'Você não tem permissão para alterar este paciente.';
+      if (e.message.contains('limiares_invalidos')) return 'Valores inválidos: o mínimo precisa ser menor que o máximo.';
+      return 'Não foi possível salvar: ${e.message}';
+    } catch (e) {
+      return 'Sem conexão. Tente de novo.';
+    }
+  }
+
+  // ---------------- refeições registradas ----------------
+  /// Alimentos registrados pelo paciente [uid] nos últimos [days] dias.
+  static Future<List<FoodLog>> listFoodLogs(String uid, {int days = 120}) async {
+    final from = DateTime.now().subtract(Duration(days: days));
+    final rows = await _c
+        .from('refeicao_registro')
+        .select()
+        .eq('paciente_id', uid)
+        .gte('data', '${from.year}-${from.month.toString().padLeft(2, '0')}-${from.day.toString().padLeft(2, '0')}')
+        .order('data', ascending: false)
+        .order('criado_em', ascending: false)
+        .limit(3000);
+    return [for (final r in rows) FoodLog.fromRow(Map<String, dynamic>.from(r))];
+  }
+
+  static Future<String?> addFoodLog(FoodLog f) async {
+    try {
+      await _c.from('refeicao_registro').insert({
+        'data': f.date,
+        'refeicao': f.meal,
+        'nome': f.name,
+        'quantidade': f.amount,
+        'kcal': f.kcal,
+        'proteina': f.protein,
+        'carbo': f.carbs,
+        'gordura': f.fat,
+        'fibra': f.fiber,
+        'taco_id': f.tacoId,
+        'gramas': f.grams,
+        'substitui': f.replaces,
+      });
+      return null;
+    } catch (e) {
+      debugPrint('[Clinic] addFoodLog falhou: $e');
+      return 'Não foi possível salvar a refeição no servidor.';
+    }
+  }
+
+  static Future<void> deleteFoodLog(int id) async {
+    try {
+      await _c.from('refeicao_registro').delete().eq('id', id);
+    } catch (e) {
+      debugPrint('[Clinic] deleteFoodLog falhou: $e');
     }
   }
 
@@ -215,6 +323,36 @@ class ClinicRepository {
   }
 
   // ---------------- conta ----------------
+  /// Grava no servidor os dados do perfil que a pessoa pode editar.
+  static Future<void> updateMyProfile(ProfileInfo p) async {
+    final uid = AuthService.user?.id;
+    if (uid == null) return;
+    await _c.from('perfil').update({
+      'nome': p.name,
+      'telefone': p.phone,
+      'data_nascimento': p.birthDate,
+      'cidade': p.city,
+      'detalhe1': p.detail1,
+      'detalhe2': p.detail2,
+      'detalhe3': p.detail3,
+      'diabetes': p.diabetes,
+    }).eq('id', uid);
+  }
+
+  /// Apaga a própria conta e os dados dela. Devolve null se deu certo, ou o erro.
+  static Future<String?> deleteMyAccount() async {
+    try {
+      await _c.rpc('excluir_minha_conta');
+      return null;
+    } on PostgrestException catch (e) {
+      debugPrint('[Clinic] deleteMyAccount: ${e.code} ${e.message}');
+      return 'Não foi possível excluir a conta: ${e.message}';
+    } catch (e) {
+      debugPrint('[Clinic] deleteMyAccount falhou: $e');
+      return 'Sem conexão. Tente de novo.';
+    }
+  }
+
   /// Perfil do usuário logado. null = a conta não existe mais (foi excluída).
   /// Lança exceção se não deu para consultar (ex.: sem internet).
   static Future<Map<String, dynamic>?> perfilStrict() async {

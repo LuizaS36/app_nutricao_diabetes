@@ -7,6 +7,7 @@ import '../widgets/common.dart';
 import '../widgets/confetti.dart';
 import '../widgets/glucose_chart.dart';
 import '../widgets/sheets.dart';
+import 'glucose_screen.dart';
 import '../nutrition.dart';
 
 class DashboardScreen extends StatelessWidget {
@@ -41,12 +42,17 @@ class DashboardScreen extends StatelessWidget {
     final today = dateKey(DateTime.now());
     // Meta do dia = soma do plano (TACO). Consumido = o que foi registrado hoje.
     final goal = Nutrition.instance.dayMacros();
+    final goalFiber = Nutrition.instance.dayMicros().fibra;
     final goalKcal = goal.kcal.round();
     final todays = state.foodLogs.where((f) => f.date == today).toList();
     final eaten = todays.fold<int>(0, (s, f) => s + f.kcal);
     final eatenP = todays.fold<double>(0, (s, f) => s + f.protein);
     final eatenC = todays.fold<double>(0, (s, f) => s + f.carbs);
     final eatenG = todays.fold<double>(0, (s, f) => s + f.fat);
+    final eatenF = todays.fold<double>(0, (s, f) => s + f.fiber);
+    final lastG = state.glucoseLogs.isNotEmpty ? state.glucoseLogs.first.value : null;
+    final gHigh = lastG != null && lastG > state.glucoseMax;
+    final gLow = lastG != null && lastG < state.glucoseMin;
     final ratio = goalKcal == 0
         ? 0.0
         : (eaten / goalKcal).clamp(0.0, 1.0).toDouble();
@@ -149,6 +155,12 @@ class DashboardScreen extends StatelessWidget {
                           goal.gordura,
                           AppColors.purple,
                         ),
+                        _Macro(
+                          'Fibras',
+                          eatenF,
+                          goalFiber,
+                          AppColors.teal,
+                        ),
                       ],
                     ),
                   ),
@@ -179,7 +191,15 @@ class DashboardScreen extends StatelessWidget {
                     ),
                   ),
                   TextButton(
-                    onPressed: () => state.setTab(2),
+                    onPressed: () => Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => GlucoseHistoryScreen(
+                          logs: state.glucoseLogs,
+                          min: state.glucoseMin,
+                          max: state.glucoseMax,
+                        ),
+                      ),
+                    ),
                     child: const Text('Histórico'),
                   ),
                 ],
@@ -201,19 +221,20 @@ class DashboardScreen extends StatelessWidget {
                     ),
                   ),
                   const Spacer(),
-                  Chip(
-                    label: const Text('Na meta'),
-                    backgroundColor: AppColors.mint,
-                    side: BorderSide.none,
-                    labelStyle: const TextStyle(
-                      color: AppColors.teal,
-                      fontWeight: FontWeight.w700,
+                  if (lastG != null)
+                    Chip(
+                      label: Text(gHigh ? 'Acima da meta' : (gLow ? 'Abaixo da meta' : 'Na meta')),
+                      backgroundColor: (gHigh || gLow) ? AppColors.warn.withValues(alpha: .15) : AppColors.mint,
+                      side: BorderSide.none,
+                      labelStyle: TextStyle(
+                        color: (gHigh || gLow) ? AppColors.warn : AppColors.teal,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
-                  ),
                 ],
               ),
               const SizedBox(height: 10),
-              GlucoseHistoryChart(logs: state.glucoseLogs, height: 150),
+              GlucoseHistoryChart(logs: state.glucoseLogs, height: 150, min: state.glucoseMin, max: state.glucoseMax),
             ],
           ),
         ),
@@ -254,7 +275,7 @@ class DashboardScreen extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        '${m.key} · ${m.time}',
+                        '${m.key} · ${state.mealTime(m.key, m.time)}',
                         style: const TextStyle(
                           fontSize: 12,
                           color: AppColors.muted,
@@ -311,10 +332,10 @@ class DashboardScreen extends StatelessWidget {
                       ),
                     ),
                   ),
-                  if (state.water >= 2.5)
+                  if (state.water * 1000 >= state.notif.waterGoalMl)
                     const Icon(Icons.star, color: Color(0xFFD4A928)),
                   Text(
-                    '${_thousands((state.water * 1000).round())} mL / 2.500 mL',
+                    '${_thousands((state.water * 1000).round())} mL / ${_thousands(state.notif.waterGoalMl)} mL',
                     style: const TextStyle(fontWeight: FontWeight.w700),
                   ),
                 ],
@@ -323,7 +344,7 @@ class DashboardScreen extends StatelessWidget {
               ClipRRect(
                 borderRadius: BorderRadius.circular(8),
                 child: LinearProgressIndicator(
-                  value: (state.water / 2.5).clamp(0, 1),
+                  value: (state.water * 1000 / state.notif.waterGoalMl).clamp(0.0, 1.0).toDouble(),
                   minHeight: 10,
                   color: AppColors.blue,
                   backgroundColor: const Color(0xFFE6F0FB),
@@ -334,7 +355,7 @@ class DashboardScreen extends StatelessWidget {
                 children: [
                   Expanded(
                     child: Text(
-                      '${_thousands((state.water * 1000).round())} mL bebidos${state.water >= 2.5 ? ' · Meta alcançada' : ''}',
+                      '${_thousands((state.water * 1000).round())} mL bebidos${state.water * 1000 >= state.notif.waterGoalMl ? ' · Meta alcançada' : ''}',
                       style: const TextStyle(
                         color: AppColors.muted,
                         fontSize: 12,
@@ -351,41 +372,46 @@ class DashboardScreen extends StatelessWidget {
             ],
           ),
         ),
-        // Próximo lembrete
+        // Próximo lembrete de medicação (do check-up de hoje)
         if (state.medications.isNotEmpty)
-          AppCard(
-            onTap: () => state.setTab(2),
-            child: Row(
-              children: [
-                IconBubble(Icons.medication_outlined, color: AppColors.purple),
-                SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'PRÓXIMO LEMBRETE',
-                        style: TextStyle(
-                          fontSize: 10,
-                          color: AppColors.muted,
-                          fontWeight: FontWeight.w700,
+          Builder(builder: (context) {
+            final next = state.nextMedication;
+            return AppCard(
+              onTap: () => state.setTab(2),
+              child: Row(
+                children: [
+                  const IconBubble(Icons.medication_outlined, color: AppColors.purple),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          next == null ? 'MEDICAÇÃO' : 'PRÓXIMO LEMBRETE',
+                          style: const TextStyle(fontSize: 10, color: AppColors.muted, fontWeight: FontWeight.w700),
                         ),
-                      ),
-                      Text(
-                        state.medications.first.name,
-                        style: TextStyle(fontWeight: FontWeight.w700),
-                      ),
-                      Text(
-                        '${state.medications.first.dose} · ${state.medications.first.type}',
-                        style: TextStyle(fontSize: 12, color: AppColors.muted),
-                      ),
-                    ],
+                        Text(
+                          next == null ? 'Tudo tomado hoje' : next.name,
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                        if (next != null)
+                          Text(
+                            '${next.dose} · ${next.type}',
+                            style: const TextStyle(fontSize: 12, color: AppColors.muted),
+                          ),
+                      ],
+                    ),
                   ),
-                ),
-                Text(state.medications.first.time, style: TextStyle(fontWeight: FontWeight.w800)),
-              ],
-            ),
-          ),
+                  if (next != null) ...[
+                    Text(next.time, style: const TextStyle(fontWeight: FontWeight.w800)),
+                    const SizedBox(width: 6),
+                    TextButton(onPressed: () => state.toggleMedTaken(next.id), child: const Text('Tomei')),
+                  ] else
+                    const Icon(Icons.check_circle, color: AppColors.teal),
+                ],
+              ),
+            );
+          }),
       ],
     );
   }
