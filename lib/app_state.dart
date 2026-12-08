@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -38,6 +39,32 @@ class AppState extends ChangeNotifier {
   final List<GlucoseLog> glucoseLogs = initialGlucose();
   final List<Medication> medications = initialMedications();
   NotificationPrefs notif = NotificationPrefs();
+
+  /// Faixa de glicemia definida pela nutricionista (padrão 70–140).
+  int glucoseMin = 70;
+  int glucoseMax = 140;
+
+  /// Data de criação da conta (acompanhamento).
+  DateTime? accountCreatedAt;
+
+  /// Horário que o paciente escolheu para cada refeição (ex.: 'Almoço' -> '12:30').
+  final Map<String, String> mealTimes = {};
+  static const _defaultTimes = {
+    'Café da manhã': '07:30',
+    'Almoço': '12:00',
+    'Lanche': '16:00',
+    'Jantar': '19:30',
+  };
+
+  /// Horário da refeição: o escolhido pelo paciente, senão o padrão.
+  String mealTime(String key, [String fallback = '']) =>
+      mealTimes[key] ??
+      (fallback.isNotEmpty && fallback != '00:00' ? fallback : (_defaultTimes[key] ?? fallback));
+
+  void setMealTime(String key, String hhmm) {
+    mealTimes[key] = hhmm;
+    notifyListeners();
+  }
 
   // ---- Nutricionista ----
   final List<Patient> patients = [...initialPatients];
@@ -107,10 +134,13 @@ class AppState extends ChangeNotifier {
     tab = 0;
     authenticated = true;
     notifyListeners();
+    _startEngine();
   }
 
   void logout() {
     AuthService.signOut();
+    _stopEngine();
+    _resetNotifications();
     if (AuthService.enabled) patients.clear(); // lista de pacientes não fica no aparelho
     nutritionistUid = null;
     nutritionistName = null;
@@ -286,13 +316,41 @@ class AppState extends ChangeNotifier {
         phone: nz(p['telefone']),
         birthDate: nz(p['data_nascimento']),
         city: nz(p['cidade']),
+        detail1: nz(p['detalhe1']),
+        detail2: nz(p['detalhe2']),
+        detail3: nz(p['detalhe3']),
+        diabetes: nz(p['diabetes']),
       );
       if (r == Role.patient) _claimLocalData(p['id'] as String);
+      _syncOldProfileUp(p, profiles[r]!);
+      glucoseMin = (p['glicemia_min'] as num?)?.toInt() ?? glucoseMin;
+      glucoseMax = (p['glicemia_max'] as num?)?.toInt() ?? glucoseMax;
+      accountCreatedAt = DateTime.tryParse('${p['criado_em']}')?.toLocal() ?? accountCreatedAt;
     }
     await _loadRemoteData(r);
     authenticate(r);
     return true;
   }
+
+  /// Contas antigas guardavam altura, peso, CRN etc. só no aparelho.
+  /// Se o servidor ainda está vazio e o e-mail confere, envia o que está aqui.
+  void _syncOldProfileUp(Map<String, dynamic> server, ProfileInfo local) {
+    bool empty(Object? v) => !(v is String && v.trim().isNotEmpty);
+    final serverEmpty = empty(server['detalhe1']) && empty(server['detalhe2']) &&
+        empty(server['detalhe3']) && empty(server['diabetes']);
+    final localHas = local.detail1.isNotEmpty || local.detail2.isNotEmpty ||
+        local.detail3.isNotEmpty || local.diabetes.isNotEmpty;
+    final sameAccount = (server['email'] as String? ?? '').toLowerCase() == AuthService.user?.email?.toLowerCase();
+    if (serverEmpty && localHas && sameAccount) {
+      ClinicRepository.updateMyProfile(local).catchError((e) => debugPrint('[Clinic] sync perfil: $e'));
+    }
+  }
+
+  // ---- Esqueci a senha (DEMONSTRAÇÃO) ----
+  /// Troca a senha direto, sem e-mail: só informa e-mail + nova senha.
+  /// ATENÇÃO: só para demonstração. Em produção, a troca precisa de confirmação por e-mail.
+  Future<AuthResult> requestPasswordReset(String email, String newPassword) =>
+      AuthService.resetPasswordDemo(email, newPassword);
 
   // ---- Conta removida pela nutricionista ----
   /// Mensagem mostrada na tela de login (ex.: conta removida).
@@ -322,6 +380,8 @@ class AppState extends ChangeNotifier {
 
   Future<void> _accountRemoved() async {
     await AuthService.signOut();
+    _stopEngine();
+    _resetNotifications();
     _wipePatientData();
     dataOwner = null;
     nutritionistUid = null;
@@ -363,6 +423,7 @@ class AppState extends ChangeNotifier {
         // quem é a nutricionista dele (aba Mensagens)
         nutritionistUid = (await ClinicRepository.perfilStrict())?['nutricionista_id'] as String?;
         nutritionistName = nutritionistUid == null ? null : await ClinicRepository.nutritionistName(nutritionistUid!);
+        await _pullPatientData(migrate: true); // glicemia e refeições registradas
       } else {
         await _loadPatients();
       }
@@ -385,12 +446,18 @@ class AppState extends ChangeNotifier {
     if (!force && _lastPlanRefresh != null && now.difference(_lastPlanRefresh!).inSeconds < 20) return;
     _lastPlanRefresh = now;
     try {
-      if (await ClinicRepository.perfilStrict() == null) {
+      final perfil = await ClinicRepository.perfilStrict();
+      if (perfil == null) {
         await _accountRemoved();
         return;
       }
+      final newMin = (perfil['glicemia_min'] as num?)?.toInt() ?? glucoseMin;
+      final newMax = (perfil['glicemia_max'] as num?)?.toInt() ?? glucoseMax;
+      final limitsChanged = newMin != glucoseMin || newMax != glucoseMax;
+      glucoseMin = newMin;
+      glucoseMax = newMax;
       final plan = await ClinicRepository.loadPlan(AuthService.user!.id);
-      if (await Nutrition.instance.setPlan(plan)) notifyListeners();
+      if (await Nutrition.instance.setPlan(plan) || limitsChanged) notifyListeners();
     } catch (e) {
       debugPrint('[Clinic] refreshPlan falhou: $e');
     }
@@ -398,8 +465,16 @@ class AppState extends ChangeNotifier {
 
   // ---- Nutricionista: pacientes, convites e dieta ----
   /// Pacientes com conta (os convites pendentes não contam).
-  int get patientCount =>
-      patients.where((p) => p.inviteCode == null).length + (AuthService.enabled ? 0 : 20);
+  int get activePatients => patients.where((p) => p.inviteCode == null && p.status != 'Pendente').length;
+  int get patientCount => activePatients;
+
+  /// Consultas agendadas de segunda a domingo da semana atual.
+  int get appointmentsThisWeek {
+    final now = DateTime.now();
+    final start = DateTime(now.year, now.month, now.day).subtract(Duration(days: now.weekday - 1));
+    final end = start.add(const Duration(days: 7));
+    return appointments.where((a) => !a.date.isBefore(start) && a.date.isBefore(end)).length;
+  }
 
   static String _initialsOf(String name) => name
       .split(' ')
@@ -415,19 +490,30 @@ class AppState extends ChangeNotifier {
     return '${d.day.toString().padLeft(2, '0')}/${d.month.toString().padLeft(2, '0')}/${d.year}';
   }
 
-  Patient _patientFromRow(Map<String, dynamic> r) {
+  Patient _patientFromRow(Map<String, dynamic> r, GlucoseLog? lastGlucose) {
     final uid = r['id'] as String;
     final n = ((r['nome'] as String?) ?? '').trim();
     final shown = n.isEmpty ? ((r['email'] as String?) ?? 'Paciente') : n;
+    String s(Object? v) => (v is String) ? v.trim() : '';
+    final gMin = (r['glicemia_min'] as num?)?.toInt() ?? 70;
+    final gMax = (r['glicemia_max'] as num?)?.toInt() ?? 140;
+    final g = lastGlucose?.value ?? 0;
+    final out = g > 0 && (g < gMin || g > gMax); // fora da faixa da nutricionista
     return Patient(
       id: uid.hashCode & 0x7fffffff,
       name: shown,
       initials: _initialsOf(shown),
-      condition: 'Paciente',
+      condition: s(r['diabetes']).isEmpty ? 'Paciente' : s(r['diabetes']),
       last: 'Cadastro em ${_fmtDate(r['criado_em'])}',
-      glucose: 0,
-      status: 'Ativo',
+      glucose: g,
+      status: out ? 'Atenção' : 'Ativo',
       uid: uid,
+      glicMin: gMin,
+      glicMax: gMax,
+      height: s(r['detalhe1']),
+      weight: s(r['detalhe2']),
+      diabetes: s(r['diabetes']),
+      createdAt: DateTime.tryParse('${r['criado_em']}')?.toLocal(),
     );
   }
 
@@ -450,8 +536,14 @@ class AppState extends ChangeNotifier {
   Future<void> _loadPatients() async {
     final rows = await ClinicRepository.listPatients();
     final invites = await ClinicRepository.listInvites();
+    Map<String, GlucoseLog> lastGlucose = {};
+    try {
+      lastGlucose = await ClinicRepository.lastGlucoseOfMyPatients();
+    } catch (e) {
+      debugPrint('[Clinic] última glicemia indisponível (rodou o supabase_pacote2.sql?): $e');
+    }
     final list = <Patient>[
-      for (final r in rows) _patientFromRow(r),
+      for (final r in rows) _patientFromRow(r, lastGlucose[r['id'] as String]),
       for (final i in invites) _inviteAsPatient(i),
     ];
     patients
@@ -513,6 +605,26 @@ class AppState extends ChangeNotifier {
     return err;
   }
 
+  /// Glicemia e refeições registradas por um paciente (vistas pela nutricionista).
+  Future<({List<GlucoseLog> glucose, List<FoodLog> foods})> loadPatientData(Patient p) async {
+    if (!AuthService.enabled || p.uid == null) {
+      return (glucose: List<GlucoseLog>.of(glucoseLogs), foods: List<FoodLog>.of(foodLogs)); // demonstração
+    }
+    return (
+      glucose: await ClinicRepository.listGlucose(p.uid!),
+      foods: await ClinicRepository.listFoodLogs(p.uid!),
+    );
+  }
+
+  /// A nutricionista muda a faixa de glicemia do paciente. Devolve null se deu certo, ou o erro.
+  Future<String?> setPatientThresholds(Patient p, int min, int max) async {
+    if (min < 40 || max > 400 || min >= max) return 'Valores inválidos: o mínimo precisa ser menor que o máximo.';
+    if (!AuthService.enabled || p.uid == null) return 'Disponível só com o Supabase ligado.';
+    final err = await ClinicRepository.setThresholds(p.uid!, min, max);
+    if (err == null) await reloadPatients();
+    return err;
+  }
+
   /// Dieta de um paciente (lida pela nutricionista na tela de dieta).
   Future<Map<String, List<PlanItem>>> loadPatientPlan(Patient p) async {
     if (!AuthService.enabled || p.uid == null) return Nutrition.instance.currentPlan;
@@ -531,9 +643,12 @@ class AppState extends ChangeNotifier {
 
   // ---- Ações: paciente ----
   void addWater() {
+    _rollWaterDay();
     final before = water;
     water = double.parse((water + 0.25).toStringAsFixed(2));
-    if (before < 2.5 && water >= 2.5) confetti = true;
+    _lastWaterAt = DateTime.now();
+    final goal = notif.waterGoalMl / 1000;
+    if (before < goal && water >= goal) confetti = true;
     notifyListeners();
   }
 
@@ -544,31 +659,119 @@ class AppState extends ChangeNotifier {
 
   /// Registra água em mL (ex.: 250). `water` continua guardado em litros.
   void addWaterMl(int ml) {
+    _rollWaterDay();
     final before = water;
     water = double.parse((water + ml / 1000).toStringAsFixed(3));
-    if (before < 2.5 && water >= 2.5) confetti = true;
+    _lastWaterAt = DateTime.now();
+    final goal = notif.waterGoalMl / 1000;
+    if (before < goal && water >= goal) confetti = true;
     notifyListeners();
+  }
+
+  // ---- Sincronização dos registros do paciente com o servidor ----
+  int _pending = 0;
+
+  /// Envia um registro; quando não há mais nada pendente, busca tudo de novo
+  /// (assim os ids locais viram os ids do servidor).
+  Future<void> _push(Future<String?> Function() send) async {
+    if (!AuthService.enabled || role != Role.patient) return;
+    _pending++;
+    try {
+      final err = await send();
+      if (err != null) debugPrint('[Clinic] $err');
+    } finally {
+      _pending--;
+    }
+    if (_pending == 0) await _pullPatientData();
+  }
+
+  /// Busca no servidor a glicemia e as refeições registradas pelo paciente.
+  /// [migrate]: contas antigas que só tinham dados no aparelho enviam o que já existe.
+  Future<void> _pullPatientData({bool migrate = false}) async {
+    final uid = AuthService.user?.id;
+    if (uid == null) return;
+    try {
+      var g = await ClinicRepository.listGlucose(uid);
+      var f = await ClinicRepository.listFoodLogs(uid);
+      if (migrate && g.isEmpty && f.isEmpty && dataOwner == uid && (glucoseLogs.isNotEmpty || foodLogs.isNotEmpty)) {
+        for (final x in glucoseLogs.reversed) {
+          await ClinicRepository.addGlucose(x);
+        }
+        for (final x in foodLogs) {
+          await ClinicRepository.addFoodLog(x);
+        }
+        g = await ClinicRepository.listGlucose(uid);
+        f = await ClinicRepository.listFoodLogs(uid);
+      }
+      glucoseLogs
+        ..clear()
+        ..addAll(g);
+      foodLogs
+        ..clear()
+        ..addAll(f);
+      notifyListeners();
+    } catch (e) {
+      debugPrint('[Clinic] não foi possível buscar glicemia/refeições (rodou o supabase_pacote2.sql?): $e');
+    }
   }
 
   void addFood(FoodLog f) {
     foodLogs.add(f);
     notifyListeners();
+    _push(() => ClinicRepository.addFoodLog(f));
   }
 
   /// Exclui um alimento já registrado (ex.: registrou errado).
   void removeFood(int id) {
     foodLogs.removeWhere((f) => f.id == id);
     notifyListeners();
+    if (AuthService.enabled && role == Role.patient) ClinicRepository.deleteFoodLog(id);
   }
 
   void addGlucose(GlucoseLog g) {
     glucoseLogs.insert(0, g);
     notifyListeners();
+    _push(() => ClinicRepository.addGlucose(g));
+    if (g.value > glucoseMax || g.value < glucoseMin) {
+      notify(
+        'alert',
+        'Glicemia fora da meta',
+        '${g.value} mg/dL está ${g.value > glucoseMax ? 'acima' : 'abaixo'} da sua meta ($glucoseMin–$glucoseMax). Avise sua nutricionista se persistir.',
+      );
+    }
   }
 
   void addMedication(Medication m) {
     medications.add(m);
     notifyListeners();
+  }
+
+  /// Check-up: marca (ou desmarca) que o remédio foi tomado hoje.
+  void toggleMedTaken(int id) {
+    final m = medications.firstWhere((x) => x.id == id);
+    final today = dateKey(DateTime.now());
+    if (m.takenOn(today)) {
+      m.takenDates.remove(today);
+    } else {
+      m.takenDates.add(today);
+    }
+    notifyListeners();
+  }
+
+  /// Próximo remédio ainda não tomado hoje (o primeiro cujo horário não passou;
+  /// se todos passaram, o mais antigo que ficou pendente). null = tudo tomado.
+  Medication? get nextMedication {
+    final today = dateKey(DateTime.now());
+    final pending = medications.where((m) => !m.takenOn(today)).toList();
+    if (pending.isEmpty) return null;
+    int mins(String hhmm) {
+      final p = hhmm.split(':');
+      return (int.tryParse(p[0]) ?? 0) * 60 + (int.tryParse(p.length > 1 ? p[1] : '0') ?? 0);
+    }
+    pending.sort((a, b) => mins(a.time).compareTo(mins(b.time)));
+    final now = DateTime.now();
+    final nowMin = now.hour * 60 + now.minute;
+    return pending.firstWhere((m) => mins(m.time) >= nowMin, orElse: () => pending.first);
   }
 
   void removeMedication(int id) {
@@ -608,12 +811,268 @@ class AppState extends ChangeNotifier {
   void saveProfile(Role r, ProfileInfo p) {
     profiles[r] = p;
     notifyListeners();
+    if (AuthService.enabled && authenticated) {
+      ClinicRepository.updateMyProfile(p).catchError((e) => debugPrint('[Clinic] updateMyProfile: $e'));
+    }
+  }
+
+  /// Exclui a própria conta. Devolve null se deu certo, ou o erro.
+  Future<String?> deleteMyAccount() async {
+    if (AuthService.enabled) {
+      final err = await ClinicRepository.deleteMyAccount();
+      if (err != null) return err;
+      await AuthService.signOut();
+    }
+    _stopEngine();
+    _resetNotifications();
+    _wipePatientData();
+    _diets.clear();
+    patients.clear();
+    appointments.clear();
+    for (final r in Role.values) {
+      profiles[r] = const ProfileInfo(
+        name: '', email: '', phone: '', birthDate: '', city: '',
+        detail1: '', detail2: '', detail3: '',
+      );
+    }
+    dataOwner = null;
+    nutritionistUid = null;
+    nutritionistName = null;
+    authenticated = false;
+    role = Role.patient;
+    tab = 0;
+    messageTarget = '';
+    notice = 'Sua conta foi excluída.';
+    notifyListeners();
+    return null;
   }
 
   bool setting(Role r, String key) => settings[r.name]![key] ?? false;
   void toggleSetting(Role r, String key) {
     settings[r.name]![key] = !setting(r, key);
     notifyListeners();
+  }
+
+  // ---- Notificações (sininho) ----
+  final List<AppNotification> notifications = [];
+  int unreadMessages = 0; // mensagens recebidas e ainda não lidas (bolinha vermelha)
+  Timer? _engine;
+  int _engineTicks = 0;
+  final Set<String> _notified = {}; // evita avisar duas vezes a mesma coisa
+  DateTime? _seenMsgAt;
+  DateTime? _lastWaterAt;
+  DateTime _lastWaterReminder = DateTime.now();
+  String _waterDate = dateKey(DateTime.now());
+
+  /// A tela principal define o que fazer para mostrar o aviso (ex.: SnackBar).
+  void Function(String message)? toastHandler;
+
+  int get unreadNotifications => notifications.where((n) => !n.read).length;
+
+  bool get _onMessagesTab => role == Role.patient ? tab == 3 : tab == 1;
+
+  /// Liga os lembretes (só enquanto o app está aberto).
+  void resumeEngine() {
+    if (authenticated) _startEngine();
+  }
+
+  void _startEngine() {
+    _engine?.cancel();
+    _engine = Timer.periodic(const Duration(seconds: 20), (_) => _engineTick());
+    Future.delayed(const Duration(seconds: 2), _engineTick);
+  }
+
+  void _stopEngine() {
+    _engine?.cancel();
+    _engine = null;
+  }
+
+  void _resetNotifications() {
+    notifications.clear();
+    _notified.clear();
+    unreadMessages = 0;
+    _seenMsgAt = null;
+    _lastWaterAt = null;
+  }
+
+  /// Cria uma notificação. [key] evita repetir o mesmo aviso.
+  void notify(String kind, String title, String body, {String? key, String? target, bool toast = true}) {
+    if (key != null) {
+      if (_notified.contains(key)) return;
+      _notified.add(key);
+      if (_notified.length > 300) _notified.remove(_notified.first);
+    }
+    notifications.insert(
+      0,
+      AppNotification(
+        id: DateTime.now().microsecondsSinceEpoch,
+        kind: kind,
+        title: title,
+        body: body,
+        at: DateTime.now(),
+        target: target,
+      ),
+    );
+    if (notifications.length > 60) notifications.removeRange(60, notifications.length);
+    notifyListeners();
+    if (toast) toastHandler?.call('$title: $body');
+  }
+
+  void markNotificationRead(int id) {
+    for (final n in notifications) {
+      if (n.id == id) n.read = true;
+    }
+    notifyListeners();
+  }
+
+  void markAllNotificationsRead() {
+    for (final n in notifications) {
+      n.read = true;
+    }
+    notifyListeners();
+  }
+
+  void clearNotifications() {
+    notifications.clear();
+    notifyListeners();
+  }
+
+  void _rollWaterDay() {
+    final today = dateKey(DateTime.now());
+    if (_waterDate != today) {
+      _waterDate = today;
+      water = 0;
+      confetti = false;
+    }
+  }
+
+  static int _mins(String hhmm) {
+    final p = hhmm.split(':');
+    return (int.tryParse(p[0]) ?? 0) * 60 + (int.tryParse(p.length > 1 ? p[1] : '0') ?? 0);
+  }
+
+  Future<void> _engineTick() async {
+    if (!authenticated) return;
+    _engineTicks++;
+    _rollWaterDay();
+    if (role == Role.patient) {
+      _remindersTick();
+    } else {
+      if (_engineTicks % 3 == 0) await reloadPatients(); // ~1 min
+      _clinicalTick();
+    }
+    await refreshUnread();
+  }
+
+  /// Paciente: refeição, remédio e água, de acordo com as preferências.
+  void _remindersTick() {
+    final now = DateTime.now();
+    final today = dateKey(now);
+    final nowMin = now.hour * 60 + now.minute;
+    if (notif.meals) {
+      for (final m in meals) {
+        final t = mealTime(m.key, m.time);
+        final at = _mins(t);
+        final done = foodLogs.any((f) => f.meal == m.key && f.date == today);
+        if (nowMin >= at && nowMin <= at + 120 && !done) {
+          notify('meal', 'Hora de ${m.key.toLowerCase()}', 'Sua refeição está marcada para as $t. Depois, registre o que comeu.',
+              key: 'meal:$today:${m.key}');
+        }
+      }
+    }
+    if (notif.medication) {
+      for (final med in medications) {
+        final at = _mins(med.time);
+        if (nowMin >= at && nowMin <= at + 180 && !med.takenOn(today)) {
+          notify('med', 'Hora do remédio', '${med.name} · ${med.dose} às ${med.time}. Marque como tomado.',
+              key: 'med:$today:${med.id}');
+        }
+      }
+    }
+    final h = int.tryParse(notif.waterInterval) ?? 0;
+    if (h > 0 && now.hour >= 7 && now.hour < 22 && water * 1000 < notif.waterGoalMl) {
+      var base = _lastWaterReminder;
+      if (_lastWaterAt != null && _lastWaterAt!.isAfter(base)) base = _lastWaterAt!;
+      if (now.difference(base).inMinutes >= h * 60) {
+        _lastWaterReminder = now;
+        notify('water', 'Hora de beber água',
+            'Você bebeu ${(water * 1000).round()} mL hoje. Meta: ${notif.waterGoalMl} mL.');
+      }
+    }
+  }
+
+  /// Nutricionista: pacientes com glicemia fora da faixa definida por ela.
+  void _clinicalTick() {
+    final today = dateKey(DateTime.now());
+    for (final p in patients) {
+      if (p.inviteCode != null || p.glucose <= 0) continue;
+      if (p.glucose > p.glicMax || p.glucose < p.glicMin) {
+        notify('alert', 'Glicemia fora da meta', '${p.name}: ${p.glucose} mg/dL (meta ${p.glicMin}–${p.glicMax})',
+            key: 'alert:$today:${p.id}:${p.glucose}', target: p.name);
+      }
+    }
+  }
+
+  String _nameOfUid(String uid) {
+    if (role == Role.patient) return nutritionistName ?? 'Sua nutricionista';
+    for (final p in patients) {
+      if (p.uid == uid) return p.name;
+    }
+    return 'Paciente';
+  }
+
+  /// Conta as mensagens não lidas (bolinha vermelha) e avisa das novas.
+  Future<void> refreshUnread() async {
+    if (!AuthService.enabled || !authenticated) {
+      if (unreadMessages != 0) {
+        unreadMessages = 0;
+        notifyListeners();
+      }
+      return;
+    }
+    final me = AuthService.user?.id;
+    if (me == null) return;
+    try {
+      final rows = await ClinicRepository.recentMessages(); // mais novas primeiro
+      final unread = [
+        for (final r in rows)
+          if (r['para_id'] == me && r['lida_em'] == null) r,
+      ];
+      DateTime? newest;
+      final fresh = <String, List<Map<String, dynamic>>>{};
+      for (final r in unread) {
+        final d = DateTime.tryParse('${r['criado_em']}');
+        if (d == null) continue;
+        if (newest == null || d.isAfter(newest)) newest = d;
+        if (_seenMsgAt != null && d.isAfter(_seenMsgAt!)) {
+          fresh.putIfAbsent(r['de_id'] as String, () => []).add(r);
+        }
+      }
+      if (_seenMsgAt == null) {
+        _seenMsgAt = newest ?? DateTime.now(); // o que já estava não lido só vira bolinha
+      } else if (newest != null && newest.isAfter(_seenMsgAt!)) {
+        _seenMsgAt = newest;
+      }
+      if (setting(role, 'messages') && !_onMessagesTab) {
+        for (final e in fresh.entries) {
+          final name = _nameOfUid(e.key);
+          final last = (e.value.first['texto'] as String?) ?? '';
+          final preview = last.length > 60 ? '${last.substring(0, 60)}...' : last;
+          notify(
+            'message',
+            'Nova mensagem de $name',
+            e.value.length == 1 ? preview : '${e.value.length} mensagens novas. Última: $preview',
+            target: name,
+          );
+        }
+      }
+      if (unread.length != unreadMessages) {
+        unreadMessages = unread.length;
+        notifyListeners();
+      }
+    } catch (e) {
+      debugPrint('[Clinic] refreshUnread falhou: $e');
+    }
   }
 
   // ---- Persistência ----
@@ -646,6 +1105,15 @@ class AppState extends ChangeNotifier {
     'settings': settings,
     'notif': notif.toJson(),
     'dataOwner': dataOwner,
+    'mealTimes': mealTimes,
+    'notifications': notifications.map((e) => e.toJson()).toList(),
+    'notified': _notified.toList(),
+    'seenMsgAt': _seenMsgAt?.toIso8601String(),
+    'waterDate': _waterDate,
+    'lastWaterAt': _lastWaterAt?.toIso8601String(),
+    'glucoseMin': glucoseMin,
+    'glucoseMax': glucoseMax,
+    'accountCreatedAt': accountCreatedAt?.toIso8601String(),
   };
 
   void _restore() {
@@ -657,6 +1125,19 @@ class AppState extends ChangeNotifier {
       role = j['role'] == 'nutritionist' ? Role.nutritionist : Role.patient;
       water = (j['water'] as num?)?.toDouble() ?? water;
       dataOwner = j['dataOwner'] as String?;
+      glucoseMin = (j['glucoseMin'] as num?)?.toInt() ?? glucoseMin;
+      glucoseMax = (j['glucoseMax'] as num?)?.toInt() ?? glucoseMax;
+      accountCreatedAt = DateTime.tryParse((j['accountCreatedAt'] as String?) ?? '');
+      (j['mealTimes'] as Map?)?.forEach((k, v) => mealTimes['$k'] = '$v');
+      for (final e in (j['notifications'] as List?) ?? const []) {
+        notifications.add(AppNotification.fromJson(Map<String, dynamic>.from(e as Map)));
+      }
+      for (final k in (j['notified'] as List?) ?? const []) {
+        _notified.add('$k');
+      }
+      _seenMsgAt = DateTime.tryParse((j['seenMsgAt'] as String?) ?? '');
+      _lastWaterAt = DateTime.tryParse((j['lastWaterAt'] as String?) ?? '');
+      _waterDate = (j['waterDate'] as String?) ?? _waterDate;
 
       List<T> list<T>(String k, T Function(Map<String, dynamic>) f) =>
           (j[k] as List)
@@ -717,6 +1198,7 @@ class AppState extends ChangeNotifier {
           Map<String, dynamic>.from(j['notif'] as Map),
         );
       }
+      _rollWaterDay(); // a água de ontem não conta hoje
     } catch (_) {
       // dado salvo inválido: ignora e usa os valores padrão
     }
