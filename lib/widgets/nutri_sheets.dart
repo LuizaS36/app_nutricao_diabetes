@@ -224,7 +224,7 @@ class _AddAppointmentFormState extends State<_AddAppointmentForm> {
           ),
           const SizedBox(height: 12),
           DropdownButtonFormField<String>(
-            value: patientNames.contains(_selectedPatient) ? _selectedPatient : null,
+            initialValue: patientNames.contains(_selectedPatient) ? _selectedPatient : null,
             decoration: const InputDecoration(labelText: 'Paciente'),
             hint: const Text('Selecione um paciente'),
             items: [
@@ -236,7 +236,7 @@ class _AddAppointmentFormState extends State<_AddAppointmentForm> {
           ),
           const SizedBox(height: 12),
           DropdownButtonFormField<String>(
-            value: _selectedType,
+            initialValue: _selectedType,
             decoration: const InputDecoration(labelText: 'Tipo de consulta'),
             items: [
               for (final t in _types)

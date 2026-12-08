@@ -1,19 +1,19 @@
 import 'models.dart';
 
 const meals = <Meal>[
-  Meal(key: 'Café da manhã', time: '00:00', title: '', kcal: 0, done: true, color: 'peach',
+  Meal(key: 'Café da manhã', time: '07:30', title: '', kcal: 0, done: true, color: 'peach',
     items: [''],
     itemAlternatives: [['']],
     alternatives: ['']),
-  Meal(key: 'Almoço', time: '00:00', title: '', kcal: 0, done: true, color: 'green',
+  Meal(key: 'Almoço', time: '12:00', title: '', kcal: 0, done: true, color: 'green',
     items: [''],
     itemAlternatives: [['']],
     alternatives: ['']),
-  Meal(key: 'Lanche', time: '00:00', title: '', kcal: 0, done: false, color: 'yellow',
+  Meal(key: 'Lanche', time: '16:00', title: '', kcal: 0, done: false, color: 'yellow',
     items: [''],
     itemAlternatives: [['']],
     alternatives: ['']),
-  Meal(key: 'Jantar', time: '00:00', title: '', kcal: 0, done: false, color: 'purple',
+  Meal(key: 'Jantar', time: '19:30', title: '', kcal: 0, done: false, color: 'purple',
     items: [''],
     itemAlternatives: [['']],
     alternatives: ['']),
